@@ -162,9 +162,15 @@ was found in, so the plugin pins that directory automatically, with no
 | Mistral Vibe | `VIBE_HOME` | `~/.vibe` |
 
 Mistral Vibe can additionally relocate just the session directory with
-`session_logging.save_dir` (env `VIBE_SESSION_LOGGING_SAVE_DIR`); the save hook
-reads it from the Vibe process the same way, but the pinned root above is
-`VIBE_HOME` — Vibe's own config resolves `save_dir` in the restored process.
+`session_logging.save_dir`, set either as the env var `VIBE_SESSION_LOGGING_SAVE_DIR`
+or in `config.toml` under `[session_logging]`. Save resolves it in Vibe's own
+precedence order: the Vibe process's env (Linux/WSL, via `/proc`), the tmux
+server's env, then the candidate's `config.toml`, then the default. The pinned
+root above stays `VIBE_HOME` (the table allows one variable per tool), so a
+`save_dir` from `config.toml` needs no pinning — the resumed Vibe reads its own
+config — but a `save_dir` set only in the Vibe process's environment is not
+replayed on restore; add `VIBE_SESSION_LOGGING_SAVE_DIR` to
+`@assistant-resurrect-capture-env` to pass it to the resumed command.
 
 On save, the directory is resolved the same way the session lookup resolves it:
 the assistant process's own value (Linux/WSL, via `/proc`), then the tmux

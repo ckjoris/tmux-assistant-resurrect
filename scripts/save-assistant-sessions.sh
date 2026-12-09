@@ -1391,9 +1391,10 @@ get_kiro_session() {
 #
 # `vibe` (the uv shim) execs `vibe-rs`, which spawns `vibe-app-server`; the
 # pane's tree always contains the launcher, so detection matches vibe/vibe-rs.
-# Sessions live under $VIBE_HOME/logs/session (VIBE_HOME default ~/.vibe;
-# the session_logging.save_dir config / VIBE_SESSION_LOGGING_SAVE_DIR env
-# relocates the whole directory). Every running session takes a PID-keyed
+# Sessions live under $VIBE_HOME/logs/session (VIBE_HOME default ~/.vibe), or
+# under session_logging.save_dir when set — via the VIBE_SESSION_LOGGING_SAVE_DIR
+# env var (candidate process first) or the [session_logging] table of the
+# candidate's config.toml. Every running session takes a PID-keyed
 # lease at logs/session/active/<uuid>.lock.json:
 #   {"acquired_at":"...","lease_version":1,"process_id":<pid>,"session_id":"<uuid>"}
 # where process_id is the vibe-app-server PID, a child of vibe-rs (verified
@@ -1410,24 +1411,79 @@ vibe_home() {
 	printf '%s\n' "$home"
 }
 
+# session_logging.save_dir from the candidate's own config.toml. The env var
+# VIBE_SESSION_LOGGING_SAVE_DIR overrides it (VIBE_* semantics), so this runs
+# only when no env value exists. The file is read under the process's own
+# VIBE_HOME where /proc exposes it. Only the save_dir key is read, as a basic
+# single-line string, in both the [session_logging] table and dotted-key form.
+_vibe_save_dir_from_config() {
+	local pid="${1:-}" home config
+	home=$(vibe_home "$pid")
+	config="$home/config.toml"
+	[ -f "$config" ] || return 0
+	awk '
+		/^[[:space:]]*\[/ {
+			in_section = ($0 ~ /^[[:space:]]*\[[[:space:]]*session_logging[[:space:]]*\][[:space:]]*$/)
+			next
+		}
+		(in_section && /^[[:space:]]*save_dir[[:space:]]*=/) || \
+		(!in_section && /^[[:space:]]*session_logging[.]save_dir[[:space:]]*=/) {
+			sub(/^[[:space:]]*(session_logging[.])?save_dir[[:space:]]*=/, "")
+			gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+			if (length($0) >= 2) {
+				q = substr($0, 1, 1)
+				# 047 is the POSIX-awk escape for a single quote; \x27 is gawk-only.
+				if ((q == "\"" || q == "\047") && substr($0, length($0)) == q)
+					$0 = substr($0, 2, length($0) - 2)
+			}
+			# A leading ~ in a config path means the user home, not VIBE_HOME.
+			if ($0 ~ /^~\//) $0 = ENVIRON["HOME"] substr($0, 2)
+			if ($0 != "") print
+			exit
+		}
+	' "$config" 2>/dev/null || true
+}
+
 vibe_session_dir() {
 	local pid="${1:-}" dir=""
+	# Effective session dir in Vibe's own precedence order: the
+	# VIBE_SESSION_LOGGING_SAVE_DIR env override (candidate process first,
+	# then the hook's environment), then session_logging.save_dir from the
+	# candidate's config.toml, then the default under VIBE_HOME.
 	dir=$(_process_env_var "$pid" VIBE_SESSION_LOGGING_SAVE_DIR)
 	[ -n "$dir" ] || dir="${VIBE_SESSION_LOGGING_SAVE_DIR:-}"
+	[ -n "$dir" ] || dir=$(_vibe_save_dir_from_config "$pid")
 	[ -n "$dir" ] || dir="$(vibe_home "$pid")/logs/session"
 	printf '%s\n' "$dir"
 }
 
 # Does a session payload for <sid> (full UUID or 8-hex prefix) still exist?
 # Restore resumes by ID, so a lease pointing at a deleted session must not win.
+# A full UUID requires an exact payload match — a shared 8-hex prefix is not
+# evidence the session exists; prefix globbing is only for short resume IDs.
 _vibe_session_dir_exists() {
-	local session_dir="$1" sid="$2" d
-	local prefix="${sid%%-*}"
-	[ -d "$session_dir/unified/$sid" ] && return 0
-	for d in "$session_dir"/unified/"$prefix"-* "$session_dir"/session_*"_$prefix"; do
-		[ -d "$d" ] && return 0
-	done
-	return 1
+	local session_dir="$1" sid="$2" d full
+	case "$sid" in
+	????????-????-????-????-????????????)
+		[ -d "$session_dir/unified/$sid" ] && return 0
+		for d in "$session_dir"/session_*"_${sid%%-*}"; do
+			[ -d "$d" ] || continue
+			full=$(jq -r '.session_id // empty' "$d/meta.json" 2>/dev/null || true)
+			[ "$full" = "$sid" ] && return 0
+		done
+		return 1
+		;;
+	????????)
+		case "$sid" in
+		*[!0-9a-fA-F]*) return 1 ;;
+		esac
+		for d in "$session_dir"/unified/"$sid"-* "$session_dir"/session_*"_$sid"; do
+			[ -d "$d" ] && return 0
+		done
+		return 1
+		;;
+	*) return 1 ;;
+	esac
 }
 
 # Expand an 8-hex resume prefix to the full UUID using the session dirs.
@@ -1504,8 +1560,28 @@ get_vibe_session() {
 	local child_pid="$1"
 	local args="$2"
 	local pane_cwd="${3:-}"
+	local allow_cwd_fallback="${4:-1}"
 	local session_dir sid=""
 	session_dir=$(vibe_session_dir "$child_pid")
+
+	# Headless one-shot runs (-p/--prompt/--prompt-file) are never resumed as
+	# sessions. Without this guard a `vibe -p task` pane can cwd-match an
+	# older session in the fallback below and restore would open it
+	# interactively. Token-exact, so a prompt merely containing "-p" as a
+	# word still counts as the flag — which is also how clap parses it.
+	local _tok _reglob=""
+	case "$-" in *f*) ;; *) _reglob=1 ;; esac
+	set -f
+	# shellcheck disable=SC2086  # flattened ps argv is intentionally tokenized
+	for _tok in $args; do
+		case "$_tok" in
+		-p | --prompt | --prompt=* | --prompt-file | --prompt-file=*)
+			[ -n "$_reglob" ] && set +f
+			return 0
+			;;
+		esac
+	done
+	[ -n "$_reglob" ] && set +f
 
 	# Primary: the PID-keyed active lease. Keyed by PID, so two sessions in
 	# one cwd never collide and a bare `vibe` is covered.
@@ -1518,19 +1594,31 @@ get_vibe_session() {
 	# Fallback 1: --resume <id> / --resume=<id> in argv, for the window right
 	# after a restore before the app-server has taken its lease. The picker
 	# form `--resume` with no value carries no ID. Anchored to hex so a
-	# trailing positional prompt cannot be mistaken for the ID.
+	# trailing positional prompt cannot be mistaken for the ID. A resolved
+	# full UUID must have its payload, exactly like the lease path — a
+	# deleted session must not be saved; an unexpanded prefix is kept as-is
+	# for layouts this script does not know.
 	local id_re='--resume[= ]+([0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{8})'
 	if [[ "$args" =~ $id_re ]]; then
 		sid="${BASH_REMATCH[1]}"
 		sid=$(_vibe_resolve_full_id "$session_dir" "$sid")
-		[ -n "$sid" ] && echo "$sid"
+		case "$sid" in
+		????????-????-????-????-????????????)
+			_vibe_session_dir_exists "$session_dir" "$sid" && echo "$sid"
+			;;
+		*)
+			echo "$sid"
+			;;
+		esac
 		return 0
 	fi
 
 	# Fallback 2 (deferred to resolver pass 2, cwd-scoped): newest session
 	# whose meta.json working_directory matches the pane cwd. Only reaches
-	# vibe versions that predate the active leases.
-	if [ -n "$pane_cwd" ] && [ -d "$session_dir" ]; then
+	# vibe versions that predate the active leases. Gated on
+	# allow_cwd_fallback so a first candidate's cwd guess cannot beat a
+	# later candidate's PID-specific lease in pass 1.
+	if [ "$allow_cwd_fallback" = "1" ] && [ -n "$pane_cwd" ] && [ -d "$session_dir" ]; then
 		local meta best_sid="" best_mtime="" mtime meta_sid meta_cwd
 		for meta in "$session_dir"/unified/*/meta.json "$session_dir"/session_*/meta.json; do
 			[ -f "$meta" ] || continue
@@ -2928,7 +3016,7 @@ resolve_pane_candidates() {
 			agy) session_id=$(get_agy_session "$cand_pid" "$cand_args" "$pane_cwd" || true) ;;
 			grok) session_id=$(get_grok_session "$cand_pid" "$cand_args" || true) ;;
 			kiro) session_id=$(get_kiro_session "$cand_pid" "$cand_args" || true) ;;
-			vibe) session_id=$(get_vibe_session "$cand_pid" "$cand_args" "$pane_cwd" || true) ;;
+			vibe) session_id=$(get_vibe_session "$cand_pid" "$cand_args" "$pane_cwd" "$allow_deferred_fallback" || true) ;;
 			esac
 
 			if [ -n "$session_id" ]; then

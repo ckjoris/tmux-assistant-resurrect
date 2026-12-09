@@ -41,6 +41,7 @@ SID_NODIR="abababab-6666-4666-8666-000000000006"
 SID_BAD="not-a-uuid"
 SID_LEGACY="0468620a-bc50-b429-f201-6bcdc344f834"
 SID_LEGACY2="11112222-3333-4333-8333-444444444444"
+SID_GHOST="aaaaaaaa-9999-4999-8999-000000000009"
 
 mk_lease() { # sid process_id [mtime]
 	printf '{"acquired_at":"2026-12-05T10:00:00.000Z","lease_version":1,"process_id":%s,"session_id":"%s"}' "$2" "$1" >"$SESS/active/$1.lock.json"
@@ -77,6 +78,10 @@ mk_lease "$SID_NODIR" 402
 mk_lease "$SID_BAD" 502
 mk_legacy "session_20260528_183737_0468620a" "$SID_LEGACY" /work/legacy "2026-05-28 18:37:37"
 mk_legacy "session_20260602_101010_11112222" "$SID_LEGACY2" /work/legacy "2026-06-02 10:10:10"
+# Pane G: vibe(900) -> 901 -> 902, lease names a full UUID whose payload is
+# gone; only a same-8-hex-prefix sibling dir exists under unified/.
+mk_lease "$SID_GHOST" 902
+mkdir -p "$SESS/unified/aaaaaaaa-2222-4222-8222-000000000002"
 export ASSISTANT_PS_TABLE="1 0
 100 1
 101 100
@@ -92,7 +97,10 @@ export ASSISTANT_PS_TABLE="1 0
 402 401
 500 1
 501 500
-502 501"
+502 501
+900 1
+901 900
+902 901"
 
 echo "== detect_tool =="
 assert_eq "bare vibe"                    "vibe" "$(detect_tool 'vibe')"
@@ -165,6 +173,48 @@ assert_eq "default ~/.vibe is not recorded" "" \
 	"$(VIBE_HOME='' ASSISTANT_PROC_ROOT="$PROC" pinned_state_root vibe 601)"
 assert_eq "state root var" "VIBE_HOME" "$(state_root_var vibe)"
 assert_eq "state root default" "$HOME/.vibe" "$(state_root_default vibe)"
+
+echo "== get_vibe_session: cwd fallback deferred to resolver pass 2 =="
+assert_eq "pass 1 (flag 0) skips the cwd fallback" "" "$(get_vibe_session 999 'vibe' /work/a 0)"
+assert_eq "pass 2 (flag 1) runs the cwd fallback" "$SID_B" "$(get_vibe_session 999 'vibe' /work/a 1)"
+assert_eq "pass 1 still resolves the lease" "$SID_A" "$(get_vibe_session 100 'vibe' '' 0)"
+
+echo "== get_vibe_session: headless modes never resolve =="
+assert_eq "vibe -p rejected even with a live lease" "" "$(get_vibe_session 100 'vibe -p do a thing')"
+assert_eq "vibe --prompt=... rejected" "" "$(get_vibe_session 100 'vibe --prompt=do it')"
+assert_eq "vibe --prompt-file rejected" "" "$(get_vibe_session 100 'vibe --prompt-file /tmp/p.txt')"
+assert_eq "interactive launch still resolves" "$SID_A" "$(get_vibe_session 100 'vibe --continue')"
+
+echo "== payload gate: exact match for full UUIDs, prefix only for short ids =="
+assert_eq "full uuid with exact unified payload" yes "$(_vibe_session_dir_exists "$SESS" "$SID_A" && echo yes || echo no)"
+assert_eq "full uuid with only a prefix sibling is not resumable" no "$(_vibe_session_dir_exists "$SESS" "$SID_GHOST" && echo yes || echo no)"
+assert_eq "short prefix matches a prefix sibling" yes "$(_vibe_session_dir_exists "$SESS" aaaaaaaa && echo yes || echo no)"
+assert_eq "full uuid named by legacy meta.json" yes "$(_vibe_session_dir_exists "$SESS" "$SID_LEGACY" && echo yes || echo no)"
+assert_eq "unknown full uuid" no "$(_vibe_session_dir_exists "$SESS" 99999999-9999-4999-8999-999999999999 && echo yes || echo no)"
+assert_eq "lease with full uuid but no exact payload -> nothing" "" "$(get_vibe_session 900 'vibe')"
+
+echo "== argv fallback: payload gate for resolved full UUIDs =="
+assert_eq "argv full uuid without payload -> nothing" "" "$(get_vibe_session 999 "vibe --resume $SID_GHOST")"
+assert_eq "argv prefix with payload expands and passes the gate" "$SID_A" "$(get_vibe_session 999 'vibe --resume aaaaaaaa')"
+assert_eq "argv unmatched prefix kept as-is" "deadbeef" "$(get_vibe_session 999 'vibe --resume deadbeef')"
+
+echo "== vibe_session_dir: session_logging.save_dir from config.toml =="
+ALT_VIBE="$SANDBOX/alt-vibe-home"
+ALT_VIBE2="$SANDBOX/alt-vibe-home2"
+mkdir -p "$ALT_VIBE" "$ALT_VIBE2" "$PROC/602"
+printf '[session_logging]\nsave_dir = "%s/custom-sessions"\n' "$ALT_VIBE" >"$ALT_VIBE/config.toml"
+printf 'session_logging.save_dir = "~/dotted-sessions"\n' >"$ALT_VIBE2/config.toml"
+printf 'VIBE_HOME=%s\0' "$ALT_VIBE" >"$PROC/602/environ"
+assert_eq "config.toml save_dir under the hook's VIBE_HOME" "$ALT_VIBE/custom-sessions" \
+	"$(VIBE_HOME="$ALT_VIBE" ASSISTANT_PROC_ROOT="$PROC" vibe_session_dir 601)"
+assert_eq "config.toml save_dir under the process's own VIBE_HOME" "$ALT_VIBE/custom-sessions" \
+	"$(ASSISTANT_PROC_ROOT="$PROC" vibe_session_dir 602)"
+assert_eq "dotted-key form, ~ expands to HOME" "$HOME/dotted-sessions" \
+	"$(VIBE_HOME="$ALT_VIBE2" ASSISTANT_PROC_ROOT="$PROC" vibe_session_dir 601)"
+assert_eq "env override beats config.toml" "/env/sessions" \
+	"$(VIBE_HOME="$ALT_VIBE" VIBE_SESSION_LOGGING_SAVE_DIR=/env/sessions ASSISTANT_PROC_ROOT="$PROC" vibe_session_dir 601)"
+assert_eq "no config, no env -> default under VIBE_HOME" "$SESS" \
+	"$(ASSISTANT_PROC_ROOT="$PROC" vibe_session_dir 601)"
 
 echo "== extract_cli_args: session selectors and headless modes are stripped =="
 # Seed the help cache so the test does not depend on a vibe binary on PATH.

@@ -1391,9 +1391,10 @@ get_kiro_session() {
 #
 # `vibe` (the uv shim) execs `vibe-rs`, which spawns `vibe-app-server`; the
 # pane's tree always contains the launcher, so detection matches vibe/vibe-rs.
-# Sessions live under $VIBE_HOME/logs/session (VIBE_HOME default ~/.vibe;
-# the VIBE_SESSION_LOGGING_SAVE_DIR env relocates the whole directory; the
-# equivalent session_logging.save_dir in config.toml is not read here). Every running session takes a PID-keyed
+# Sessions live under $VIBE_HOME/logs/session (VIBE_HOME default ~/.vibe), or
+# under session_logging.save_dir when set — via the VIBE_SESSION_LOGGING_SAVE_DIR
+# env var (candidate process first) or the [session_logging] table of the
+# candidate's config.toml. Every running session takes a PID-keyed
 # lease at logs/session/active/<uuid>.lock.json:
 #   {"acquired_at":"...","lease_version":1,"process_id":<pid>,"session_id":"<uuid>"}
 # where process_id is the vibe-app-server PID, a child of vibe-rs (verified
@@ -1410,10 +1411,48 @@ vibe_home() {
 	printf '%s\n' "$home"
 }
 
+# session_logging.save_dir from the candidate's own config.toml. The env var
+# VIBE_SESSION_LOGGING_SAVE_DIR overrides it (VIBE_* semantics), so this runs
+# only when no env value exists. The file is read under the process's own
+# VIBE_HOME where /proc exposes it. Only the save_dir key is read, as a basic
+# single-line string, in both the [session_logging] table and dotted-key form.
+_vibe_save_dir_from_config() {
+	local pid="${1:-}" home config
+	home=$(vibe_home "$pid")
+	config="$home/config.toml"
+	[ -f "$config" ] || return 0
+	awk '
+		/^[[:space:]]*\[/ {
+			in_section = ($0 ~ /^[[:space:]]*\[[[:space:]]*session_logging[[:space:]]*\][[:space:]]*$/)
+			next
+		}
+		(in_section && /^[[:space:]]*save_dir[[:space:]]*=/) || \
+		(!in_section && /^[[:space:]]*session_logging[.]save_dir[[:space:]]*=/) {
+			sub(/^[[:space:]]*(session_logging[.])?save_dir[[:space:]]*=/, "")
+			gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+			if (length($0) >= 2) {
+				q = substr($0, 1, 1)
+				# 047 is the POSIX-awk escape for a single quote; \x27 is gawk-only.
+				if ((q == "\"" || q == "\047") && substr($0, length($0)) == q)
+					$0 = substr($0, 2, length($0) - 2)
+			}
+			# A leading ~ in a config path means the user home, not VIBE_HOME.
+			if ($0 ~ /^~\//) $0 = ENVIRON["HOME"] substr($0, 2)
+			if ($0 != "") print
+			exit
+		}
+	' "$config" 2>/dev/null || true
+}
+
 vibe_session_dir() {
 	local pid="${1:-}" dir=""
+	# Effective session dir in Vibe's own precedence order: the
+	# VIBE_SESSION_LOGGING_SAVE_DIR env override (candidate process first,
+	# then the hook's environment), then session_logging.save_dir from the
+	# candidate's config.toml, then the default under VIBE_HOME.
 	dir=$(_process_env_var "$pid" VIBE_SESSION_LOGGING_SAVE_DIR)
 	[ -n "$dir" ] || dir="${VIBE_SESSION_LOGGING_SAVE_DIR:-}"
+	[ -n "$dir" ] || dir=$(_vibe_save_dir_from_config "$pid")
 	[ -n "$dir" ] || dir="$(vibe_home "$pid")/logs/session"
 	printf '%s\n' "$dir"
 }
@@ -1601,7 +1640,10 @@ get_vibe_session() {
 	# Fallback 1: --resume <id> / --resume=<id> in argv, for the window right
 	# after a restore before the app-server has taken its lease. The picker
 	# form `--resume` with no value carries no ID. Anchored to hex so a
-	# trailing positional prompt cannot be mistaken for the ID.
+	# trailing positional prompt cannot be mistaken for the ID. A resolved
+	# full UUID must have its payload, exactly like the lease path — a
+	# deleted session must not be saved; an unexpanded prefix is kept as-is
+	# for layouts this script does not know.
 	local id_re='--resume[= ]+([0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{8})'
 	if [[ "$args" =~ $id_re ]]; then
 		sid="${BASH_REMATCH[1]}"

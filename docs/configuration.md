@@ -161,18 +161,18 @@ was found in, so the plugin pins that directory automatically, with no
 | Kiro CLI | `KIRO_HOME` | `~/.kiro` |
 | Mistral Vibe | `VIBE_HOME` | `~/.vibe` |
 
-Mistral Vibe can additionally relocate just the session directory. The save
-hook honors only the environment variable `VIBE_SESSION_LOGGING_SAVE_DIR`,
-read from the Vibe process the same way (Linux/WSL), then the hook's
-environment. A `session_logging.save_dir` set only in Vibe's `config.toml` is
-**not** read: those sessions are detected but not resolved. Set the
-environment variable instead, or keep the default location under `VIBE_HOME`.
+Mistral Vibe can additionally relocate just the session directory with
+`session_logging.save_dir`, set either as the env var `VIBE_SESSION_LOGGING_SAVE_DIR`
+or in `config.toml` under `[session_logging]`. Save resolves it in Vibe's own
+precedence order: the Vibe process's env (Linux/WSL, via `/proc`), the tmux
+server's env, then the candidate's `config.toml`, then the default.
 
 The pinned root above is `VIBE_HOME` only; the save-dir override is not
-recorded in the sidecar. If it is set in the tmux server's environment the
-restored process inherits it. If it is set only in the shell that started
-`vibe`, add it to `@assistant-resurrect-capture-env` so restore replays it
-(capture reads `/proc`, so this works on Linux/WSL only):
+recorded in the sidecar. A `save_dir` from `config.toml` needs no pinning —
+the resumed Vibe reads its own config. If the env var is set in the tmux
+server's environment the restored process inherits it; if it is set only in
+the shell that started `vibe`, add it to `@assistant-resurrect-capture-env` so
+restore replays it (capture reads `/proc`, so this works on Linux/WSL only):
 
 ```bash
 set -g @assistant-resurrect-capture-env 'VIBE_SESSION_LOGGING_SAVE_DIR'

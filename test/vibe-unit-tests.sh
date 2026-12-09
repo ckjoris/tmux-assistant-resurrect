@@ -256,6 +256,29 @@ assert_eq "default ~/.vibe is not recorded" "" \
 assert_eq "state root var" "VIBE_HOME" "$(state_root_var vibe)"
 assert_eq "state root default" "$HOME/.vibe" "$(state_root_default vibe)"
 
+echo "== argv fallback: a resolved full UUID needs its payload too =="
+assert_eq "argv full uuid without payload -> nothing" "" "$(get_vibe_session 999 "vibe --resume $SID_NODIR")"
+assert_eq "argv prefix with payload expands and passes the gate" "$SID_A" "$(get_vibe_session 999 'vibe --resume aaaaaaaa')"
+assert_eq "argv unmatched prefix kept as-is" "deadbeef" "$(get_vibe_session 999 'vibe --resume deadbeef')"
+
+echo "== vibe_session_dir: session_logging.save_dir from config.toml =="
+ALT_VIBE="$SANDBOX/alt-vibe-home"
+ALT_VIBE2="$SANDBOX/alt-vibe-home2"
+mkdir -p "$ALT_VIBE" "$ALT_VIBE2" "$PROC/602"
+printf '[session_logging]\nsave_dir = "%s/custom-sessions"\n' "$ALT_VIBE" >"$ALT_VIBE/config.toml"
+printf 'session_logging.save_dir = "~/dotted-sessions"\n' >"$ALT_VIBE2/config.toml"
+printf 'VIBE_HOME=%s\0' "$ALT_VIBE" >"$PROC/602/environ"
+assert_eq "config.toml save_dir under the hook's VIBE_HOME" "$ALT_VIBE/custom-sessions" \
+	"$(VIBE_HOME="$ALT_VIBE" ASSISTANT_PROC_ROOT="$PROC" vibe_session_dir 601)"
+assert_eq "config.toml save_dir under the process's own VIBE_HOME" "$ALT_VIBE/custom-sessions" \
+	"$(ASSISTANT_PROC_ROOT="$PROC" vibe_session_dir 602)"
+assert_eq "dotted-key form, ~ expands to HOME" "$HOME/dotted-sessions" \
+	"$(VIBE_HOME="$ALT_VIBE2" ASSISTANT_PROC_ROOT="$PROC" vibe_session_dir 601)"
+assert_eq "env override beats config.toml" "/env/sessions" \
+	"$(VIBE_HOME="$ALT_VIBE" VIBE_SESSION_LOGGING_SAVE_DIR=/env/sessions ASSISTANT_PROC_ROOT="$PROC" vibe_session_dir 601)"
+assert_eq "no config, no env -> default under VIBE_HOME" "$SESS" \
+	"$(ASSISTANT_PROC_ROOT="$PROC" vibe_session_dir 601)"
+
 echo "== extract_cli_args: session selectors and headless modes are stripped =="
 # Seed the help cache so the test does not depend on a vibe binary on PATH.
 # A plain single-quoted string, not $(cat <<'HELP' ...): bash 3.2 mis-parses a
